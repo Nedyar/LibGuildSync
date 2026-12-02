@@ -362,8 +362,12 @@ H.FrameMethods = {
     CreateTexture = function(self)
         return NewObject(self._client, "Texture")
     end,
+    -- Its frame kept, for the tests to check what it is drawn over: a
+    -- frame's children draw over all of its own regions.
     CreateFontString = function(self)
-        return NewObject(self._client, "FontString")
+        local text = NewObject(self._client, "FontString")
+        text._parent = self
+        return text
     end,
     GetName = function(self)
         return self._name
@@ -939,10 +943,36 @@ function World:Vault()
     return self.vault
 end
 
-function World:VaultTab(name, viewable)
+-- viewable: true (the default) or false for every rank, or { [rank name] =
+-- true } for those ranks only (the guild master views every tab). icon: a
+-- file ID (the default, 133784) or 0 for none.
+function World:VaultTab(name, viewable, icon)
     local tabs = self:Vault().tabs
-    tabs[#tabs + 1] = { name = name, viewable = viewable ~= false, log = {} }
+    if viewable == nil then
+        viewable = true
+    end
+    tabs[#tabs + 1] = { name = name, viewable = viewable, icon = icon or 133784, log = {}, slots = {} }
     return #tabs
+end
+
+-- An item in a tab's slot, on the server (nil itemID: the slot emptied). A
+-- client knows it once it asks for the tab (QueryGuildBankTab), or is told
+-- of a change (World:VaultPush).
+function World:VaultSlot(tab, slot, itemID, count, link)
+    self:Vault().tabs[tab].slots[slot] = itemID and { itemID = itemID, count = count or 1, link = link } or nil
+end
+
+-- The server telling a client at the vault what a tab holds now, as it does
+-- for the tab shown and after QueryGuildBankTab.
+function World:VaultPush(client, tab)
+    local info = self.vault and self.vault.tabs[tab]
+    local copy = {}
+    for slot, item in pairs(info and info.slots or {}) do
+        copy[slot] = item
+    end
+    client.vaultSlots = client.vaultSlots or {}
+    client.vaultSlots[tab] = copy
+    self:FireEvent(client, "GUILDBANKBAGSLOTS_CHANGED")
 end
 
 -- kind: "deposit", "withdraw", "repair"... as GetGuildBankMoneyTransaction
@@ -1991,7 +2021,40 @@ function World:MakeEnv(client)
     api.GetGuildBankTabInfo = function(tab)
         local info = world.vault and world.vault.tabs[tab]
         if info then
-            return info.name, 133784, info.viewable, true, -1, -1, false
+            local viewable = info.viewable
+            if type(viewable) == "table" then
+                local rank
+                for _, member in ipairs(world.roster) do
+                    if member.client == client then
+                        rank = member
+                    end
+                end
+                viewable = rank ~= nil and (rank.rankIndex == 0 or viewable[rank.rank] == true)
+            end
+            return info.name, info.icon, viewable, true, -1, -1, false
+        end
+    end
+    -- A tab's items: known once asked for, as they were then (World:VaultPush).
+    -- client.vaultQueries counts the tabs asked for.
+    api.QueryGuildBankTab = function(tab)
+        client.vaultQueries = (client.vaultQueries or 0) + 1
+        world:Schedule(0.2, function()
+            world:VaultPush(client, tab)
+        end, client)
+    end
+    local function VaultSlot(tab, slot)
+        return client.vaultSlots and client.vaultSlots[tab] and client.vaultSlots[tab][slot]
+    end
+    api.GetGuildBankItemInfo = function(tab, slot)
+        local item = VaultSlot(tab, slot)
+        if item then
+            return 134400, item.count, false, false, 1
+        end
+    end
+    api.GetGuildBankItemLink = function(tab, slot)
+        local item = VaultSlot(tab, slot)
+        if item then
+            return item.link or ("|cffffffff|Hitem:%d::::::::|h[Item%d]|h|r"):format(item.itemID, item.itemID)
         end
     end
     api.GetNumGuildBankTransactions = function(tab)
